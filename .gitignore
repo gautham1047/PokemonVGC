@@ -7,6 +7,9 @@ __pycache__/
 # Model artifacts
 checkpoints/
 
+# Training run logs
+*_run.txt
+
 # Local Pokémon Showdown server clone (see README for setup)
 pokemon-showdown/
 

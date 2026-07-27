@@ -16,6 +16,9 @@ $root = Split-Path -Parent $PSScriptRoot           # repo root (parent of vgc/)
 $py = Join-Path $root ".venv\Scripts\python.exe"
 $env:PYTHONPATH = $root
 
+# Defaults to gen9ou with the fixed archetype team pool (see vgc/teams.py).
+# Thorough settings: bigger batches (lower-variance gradients) + 100-battle evals.
+# ~6k episodes; gen9ou battles run longer than randombattle, so watch the ep/s it prints.
 & $py -m vgc.train --opponent maxbp `
-    --updates 100 --episodes-per-update 10 `
-    --eval-every 10 --eval-episodes 30 --seed 0 @ExtraArgs
+    --updates 250 --episodes-per-update 20 `
+    --eval-every 25 --eval-episodes 100 --seed 0 @ExtraArgs

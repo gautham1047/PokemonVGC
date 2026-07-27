@@ -24,6 +24,7 @@ from torch.distributions import Categorical
 from vgc.model import VGCPolicyValueNet
 from vgc.opponents import opponent_action
 from vgc.state_encoding import VGCSinglesEnv
+from vgc.teams import PoolTeambuilder
 
 CKPT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "checkpoints")
 
@@ -34,34 +35,29 @@ def run_episode(env, net, opp_kind, rng, learner, opp, greedy=False, record=True
     transitions: dict of lists -> obs, mask, action, logp, value, reward.
     """
     obs, _ = env.reset()
-    obss, masks, actions, logps, values, rewards = [], [], [], [], [], []
+    obss, masks, actions = [], [], []
     won = None
     while env.agents:
-        l_obs = torch.from_numpy(obs[learner]["observation"]).float().unsqueeze(0)
-        l_mask = torch.from_numpy(obs[learner]["action_mask"]).float().unsqueeze(0)
-        logits, value = net(l_obs, l_mask)
-        dist = Categorical(logits=logits)
-        if greedy:
-            action = torch.argmax(logits, dim=-1)
-        else:
-            action = dist.sample()
-
-        acts = {learner: np.int64(action.item())}
-        if opp in env.agents:
+        acts = {}
+        # Only act/record for an agent on steps where it is actually to move; the env
+        # ignores actions for non-moving agents, and recording them would feed the
+        # policy gradient junk transitions (the outcome attributed to a no-op action).
+        if env.agent1_to_move:
+            l_obs = torch.from_numpy(obs[learner]["observation"]).float().unsqueeze(0)
+            l_mask = torch.from_numpy(obs[learner]["action_mask"]).float().unsqueeze(0)
+            logits, _ = net(l_obs, l_mask)
+            action = torch.argmax(logits, dim=-1) if greedy else Categorical(logits=logits).sample()
+            acts[learner] = np.int64(action.item())
+            if record:
+                obss.append(obs[learner]["observation"])
+                masks.append(obs[learner]["action_mask"])
+                actions.append(action.item())
+        if env.agent2_to_move:
             acts[opp] = opponent_action(opp_kind, env.battle2,
                                         obs[opp]["action_mask"], rng)
 
-        if record:
-            obss.append(obs[learner]["observation"])
-            masks.append(obs[learner]["action_mask"])
-            actions.append(action.item())
-            logps.append(dist.log_prob(action).item())
-            values.append(value.item())
-
         obs, reward, term, trunc, _ = env.step(acts)
         r = reward.get(learner, 0.0)
-        if record:
-            rewards.append(r)
         if r != 0.0:
             won = r > 0
 
@@ -69,11 +65,17 @@ def run_episode(env, net, opp_kind, rng, learner, opp, greedy=False, record=True
         won = False
     if not record:
         return None, won
+    # Sparse reward: only the terminal outcome is nonzero. Attribute it to the sequence
+    # of decisions the learner actually made (last decision gets the ±1); main() then
+    # discounts it back over those decisions.
+    rewards = np.zeros(len(actions), dtype=np.float32)
+    if len(actions) > 0:
+        rewards[-1] = 1.0 if won else -1.0
     return {
         "obs": np.array(obss, dtype=np.float32),
         "mask": np.array(masks, dtype=np.float32),
         "action": np.array(actions, dtype=np.int64),
-        "reward": np.array(rewards, dtype=np.float32),
+        "reward": rewards,
     }, won
 
 
@@ -103,6 +105,9 @@ def main():
     p.add_argument("--updates", type=int, default=40)
     p.add_argument("--episodes-per-update", type=int, default=10)
     p.add_argument("--opponent", choices=["random", "maxbp"], default="random")
+    p.add_argument("--format", default="gen9ou",
+                   help="Battle format. gen9ou (default) draws from the fixed team pool; "
+                        "gen9randombattle uses server-generated random teams (no pool).")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--gamma", type=float, default=0.99)
     p.add_argument("--entropy-coef", type=float, default=0.01)
@@ -115,8 +120,18 @@ def main():
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     os.makedirs(CKPT_DIR, exist_ok=True)
+    # One checkpoint file per run (opponent + start time + seed) so runs never clobber
+    # each other. Updated in place at each eval, so it always holds this run's latest.
+    run_id = f"{args.opponent}_{args.format}_{time.strftime('%Y%m%d-%H%M%S')}_seed{args.seed}"
+    ckpt_path = os.path.join(CKPT_DIR, run_id + ".pt")
+    print(f"run_id={run_id} -> {ckpt_path}")
 
-    env = VGCSinglesEnv(battle_format="gen9randombattle", strict=False)
+    # Non-random formats need teams; draw from the fixed archetype pool (seeded so both
+    # sides sample reproducibly). Random battles generate teams server-side.
+    team = None if "randombattle" in args.format else PoolTeambuilder(seed=args.seed)
+    if team is not None:
+        print(f"team pool ({len(team.labels)}): {team.labels}")
+    env = VGCSinglesEnv(battle_format=args.format, strict=False, team=team)
     net = VGCPolicyValueNet()
     opt = torch.optim.Adam(net.parameters(), lr=args.lr)
 
@@ -170,8 +185,14 @@ def main():
         if update % args.eval_every == 0 or update == args.updates:
             wr = evaluate(env, net, args.opponent, rng, learner, opp, args.eval_episodes)
             print(f"  >> held-out win rate: {wr:.2f}")
-            torch.save({"model": net.state_dict(), "update": update, "eval_wr": wr},
-                       os.path.join(CKPT_DIR, "latest.pt"))
+            torch.save({
+                "model": net.state_dict(),
+                "update": update,
+                "eval_wr": wr,
+                "opponent": args.opponent,
+                "seed": args.seed,
+                "run_id": run_id,
+            }, ckpt_path)
 
     env.close()
     print(f"done. total episodes={ep_count}, "
