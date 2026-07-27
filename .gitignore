@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Model artifacts
+checkpoints/
+
+# Local Pokémon Showdown server clone (see README for setup)
+pokemon-showdown/
+
+# Internal planning / progress notes (kept out of the public repo on purpose).
+# Convention: name planning docs *plan.md so they're auto-excluded.
+*plan.md
+progress.md
+
+# OS / editor
+.DS_Store
