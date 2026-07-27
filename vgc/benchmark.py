@@ -91,10 +91,13 @@ def main():
     env.reset()
     learner, opp = env.possible_agents[0], env.possible_agents[1]
 
-    # Two meaningful comparisons only: `type-aware` (the strong scripted floor) and,
-    # optionally, a frozen previous net (net-vs-net progress marker). random/maxbp are
-    # dropped -- too weak to differentiate models. Each entry: (label, opp_fn).
-    battery = [("type-aware", lambda b, m, r: opponent_action("type-aware", b, m, r))]
+    # The meaningful comparisons: `type-aware` (our scripted floor), `heuristic` (poke-env's
+    # SimpleHeuristicsPlayer -- the stronger external bot), and optionally a frozen previous
+    # net (net-vs-net progress marker). random/maxbp dropped -- too weak to differentiate.
+    battery = [
+        ("type-aware", lambda b, m, r: opponent_action("type-aware", b, m, r)),
+        ("heuristic", lambda b, m, r: opponent_action("heuristic", b, m, r)),
+    ]
     if args.frozen:
         frozen, fckpt = load_net(args.frozen)
         label = f"frozen:{fckpt.get('run_id', args.frozen)}"

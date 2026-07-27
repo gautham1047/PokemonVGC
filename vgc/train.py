@@ -104,7 +104,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--updates", type=int, default=40)
     p.add_argument("--episodes-per-update", type=int, default=10)
-    p.add_argument("--opponent", choices=["random", "maxbp", "type-aware", "speed-aware"],
+    p.add_argument("--opponent",
+                   choices=["random", "maxbp", "type-aware", "speed-aware", "heuristic"],
                    default="random")
     p.add_argument("--format", default="gen9ou",
                    help="Battle format. gen9ou (default) draws from the fixed team pool; "

@@ -163,7 +163,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--updates", type=int, default=250)
     p.add_argument("--episodes-per-update", type=int, default=40)  # bigger batch = lower-variance advantages
-    p.add_argument("--opponent", choices=["random", "maxbp", "type-aware", "speed-aware"],
+    p.add_argument("--opponent",
+                   choices=["random", "maxbp", "type-aware", "speed-aware", "heuristic"],
                    default="type-aware",
                    help="single training opponent, AND the scripted yardstick reported in "
                         "the eval line (kept fixed so runs stay comparable). Ignored for "

@@ -11,7 +11,12 @@ by strength:
   - speed-aware: type-aware PLUS (a) OFFENSIVE switching -- swap to a benched mon whose best
                  move beats the active's best by a margin TAU (threshold avoids churn), and
                  (b) SPEED awareness -- base-stat speed decides who moves first, used to avoid
-                 sending a slower, weak mon into a strong attacker. The strongest heuristic.
+                 sending a slower, weak mon into a strong attacker. The strongest OWN heuristic.
+  - heuristic  : poke-env's own `SimpleHeuristicsPlayer` -- a community-standard open-source
+                 bot, stronger than the above (damage-ratio estimation from stats, setup /
+                 hazard / anti-hazard moves, matchup-based switching, tera). Ported for free:
+                 its `choose_singles_move` is a static method, so we call it directly on our
+                 battle2 (no websocket client) and convert its order to an action index.
 
 These are used both singly (--opponent) and as members of a weighted training mixture
 (see train_ppo). opponent_action(kind, ...) is the scripted dispatch.
@@ -19,6 +24,7 @@ These are used both singly (--opponent) and as members of a weighted training mi
 
 import numpy as np
 from poke_env.environment.singles_env import SinglesEnv
+from poke_env.player.baselines import SimpleHeuristicsPlayer
 from poke_env.player.player import Player
 
 TAU = 0.4  # offensive-switch margin: a bench mon must beat the active's best move by this
@@ -169,6 +175,17 @@ def speed_aware_action(battle, mask, rng):
     return random_action(mask, rng)
 
 
+def heuristic_action(battle, mask, rng):
+    """poke-env's SimpleHeuristicsPlayer, called via its static decision method."""
+    if battle is None or battle.active_pokemon is None:
+        return random_action(mask, rng)
+    try:
+        order, _ = SimpleHeuristicsPlayer.choose_singles_move(battle)
+        return _order_to_action(order, battle, mask, rng)
+    except Exception:
+        return random_action(mask, rng)
+
+
 def opponent_action(kind, battle, mask, rng):
     if kind == "maxbp":
         return maxbp_action(battle, mask, rng)
@@ -176,4 +193,6 @@ def opponent_action(kind, battle, mask, rng):
         return type_aware_action(battle, mask, rng)
     if kind == "speed-aware":
         return speed_aware_action(battle, mask, rng)
+    if kind == "heuristic":
+        return heuristic_action(battle, mask, rng)
     return random_action(mask, rng)
