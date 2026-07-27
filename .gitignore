@@ -7,8 +7,11 @@ __pycache__/
 # Model artifacts
 checkpoints/
 
-# Training run logs
-*_run.txt
+# Local launcher scripts + run logs / scratch text — kept local, not in the repo.
+*.ps1
+*.txt
+# ...except the team files, which the trainer loads at runtime (must stay tracked).
+!vgc/teams/*.txt
 
 # Local Pokémon Showdown server clone (see README for setup)
 pokemon-showdown/
