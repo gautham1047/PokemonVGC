@@ -24,9 +24,10 @@ import torch
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
+from vgc.benchmark import _greedy_action, load_net, play_match
 from vgc.model import VGCPolicyValueNet
 from vgc.opponents import opponent_action
-from vgc.state_encoding import VGCSinglesEnv
+from vgc.state_encoding import VGCSinglesEnv, embed_battle
 from vgc.teams import PoolTeambuilder
 from vgc.train import CKPT_DIR, evaluate  # reuse greedy eval + checkpoint dir
 
@@ -161,6 +162,13 @@ def main():
     p.add_argument("--value-coef", type=float, default=0.5)
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-episodes", type=int, default=100)
+    p.add_argument("--init", default=None,
+                   help="warm-start the policy/value net from this checkpoint (fine-tune "
+                        "instead of training from scratch -- the actions are already close)")
+    p.add_argument("--benchmark-ckpt", default=None,
+                   help="frozen checkpoint to face net-vs-net at each eval (a HELD-OUT "
+                        "signal reported alongside in-distribution eval -- A and B in one run)")
+    p.add_argument("--benchmark-episodes", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
@@ -176,7 +184,17 @@ def main():
         print(f"team pool ({len(team.labels)}): {team.labels}")
     env = VGCSinglesEnv(battle_format=args.format, strict=False, team=team)
     net = VGCPolicyValueNet()
+    if args.init:
+        ck = torch.load(args.init, map_location="cpu")
+        net.load_state_dict(ck["model"])
+        print(f"warm-started from {args.init} (was eval_wr={ck.get('eval_wr')})")
     opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+
+    # Held-out benchmark opponent: a frozen net we NEVER train against. Its win rate is the
+    # honest progress signal when we're training against a scripted bot (Option B).
+    bench_net = load_net(args.benchmark_ckpt)[0] if args.benchmark_ckpt else None
+    def bench_opp(b, m, r):
+        return _greedy_action(bench_net, embed_battle(b), m)
 
     env.reset()
     learner, opp = env.possible_agents[0], env.possible_agents[1]
@@ -200,10 +218,18 @@ def main():
 
         if update % args.eval_every == 0 or update == args.updates:
             wr = evaluate(env, net, args.opponent, rng, learner, opp, args.eval_episodes)
-            print(f"  >> held-out win rate: {wr:.2f}")
+            line = f"  >> eval vs {args.opponent}: {wr:.2f}"
+            bench_wr = None
+            if bench_net is not None:
+                net.eval()
+                bench_wr = play_match(env, net, learner, opp, bench_opp, rng,
+                                      args.benchmark_episodes)
+                net.train()
+                line += f" | vs benchmark(frozen): {bench_wr:.2f}"
+            print(line)
             torch.save({"model": net.state_dict(), "update": update, "eval_wr": wr,
-                        "opponent": args.opponent, "seed": args.seed, "run_id": run_id},
-                       ckpt_path)
+                        "benchmark_wr": bench_wr, "opponent": args.opponent,
+                        "seed": args.seed, "run_id": run_id}, ckpt_path)
 
     env.close()
     print(f"done. total episodes={ep_count}, wall={time.perf_counter() - start:.1f}s")

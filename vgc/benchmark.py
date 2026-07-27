@@ -91,11 +91,10 @@ def main():
     env.reset()
     learner, opp = env.possible_agents[0], env.possible_agents[1]
 
-    # Scripted battery + optional frozen-net opponent. Each entry: (label, opp_fn).
-    battery = [
-        (kind, lambda b, m, r, k=kind: opponent_action(k, b, m, r))
-        for kind in ("random", "maxbp", "smart")
-    ]
+    # Two meaningful comparisons only: `smart` (the strong scripted floor) and, optionally,
+    # a frozen previous net (net-vs-net progress marker). random/maxbp are dropped -- they're
+    # too weak to differentiate models. Each entry: (label, opp_fn).
+    battery = [("smart", lambda b, m, r: opponent_action("smart", b, m, r))]
     if args.frozen:
         frozen, fckpt = load_net(args.frozen)
         label = f"frozen:{fckpt.get('run_id', args.frozen)}"
