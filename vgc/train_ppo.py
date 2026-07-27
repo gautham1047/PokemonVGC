@@ -146,7 +146,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--updates", type=int, default=250)
     p.add_argument("--episodes-per-update", type=int, default=40)  # bigger batch = lower-variance advantages
-    p.add_argument("--opponent", choices=["random", "maxbp"], default="maxbp")
+    p.add_argument("--opponent", choices=["random", "maxbp", "smart"], default="maxbp")
     p.add_argument("--format", default="gen9ou")
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--minibatch", type=int, default=128)
