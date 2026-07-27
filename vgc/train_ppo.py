@@ -44,12 +44,29 @@ def compute_gae(rewards, values, gamma, lam):
     return adv
 
 
-def collect_rollout(env, net, opp_kind, rng, learner, opp, n_episodes, gamma, lam):
-    """Play n_episodes; return a flat batch of transitions + train win rate."""
+def _net_opp_fn(opp_net):
+    """An opponent callable that SAMPLES from a frozen net's policy (self-play member)."""
+    def f(battle, mask, rng):
+        o = torch.from_numpy(embed_battle(battle)).float().unsqueeze(0)
+        m = torch.from_numpy(mask).float().unsqueeze(0)
+        with torch.no_grad():
+            logits, _ = opp_net(o, m)
+        return np.int64(Categorical(logits=logits).sample().item())
+    return f
+
+
+def collect_rollout(env, net, pool, weights, rng, learner, opp, n_episodes, gamma, lam):
+    """Play n_episodes vs opponents drawn per-episode from a weighted `pool` of callables.
+
+    pool: list of opp_fn(battle, mask, rng) -> action. weights: matching probabilities.
+    A single-opponent run is just a pool of one. Sampling per episode (not per step) keeps
+    each battle coherent while mixing opponents across the rollout.
+    """
     obs_b, mask_b, act_b, logp_b, adv_b, ret_b = [], [], [], [], [], []
     wins = 0
     for _ in range(n_episodes):
         obs, _ = env.reset()
+        opp_fn = pool[rng.choice(len(pool), p=weights)]
         ep_obs, ep_mask, ep_act, ep_logp, ep_val = [], [], [], [], []
         won = None
         while env.agents:
@@ -68,8 +85,7 @@ def collect_rollout(env, net, opp_kind, rng, learner, opp, n_episodes, gamma, la
                 ep_logp.append(dist.log_prob(action).item())
                 ep_val.append(value.item())
             if env.agent2_to_move:
-                acts[opp] = opponent_action(opp_kind, env.battle2,
-                                            obs[opp]["action_mask"], rng)
+                acts[opp] = opp_fn(env.battle2, obs[opp]["action_mask"], rng)
             obs, reward, term, trunc, _ = env.step(acts)
             r = reward.get(learner, 0.0)
             if r != 0.0:
@@ -147,7 +163,11 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--updates", type=int, default=250)
     p.add_argument("--episodes-per-update", type=int, default=40)  # bigger batch = lower-variance advantages
-    p.add_argument("--opponent", choices=["random", "maxbp", "smart"], default="maxbp")
+    p.add_argument("--opponent", choices=["random", "maxbp", "type-aware", "speed-aware"],
+                   default="type-aware",
+                   help="single training opponent, AND the scripted yardstick reported in "
+                        "the eval line (kept fixed so runs stay comparable). Ignored for "
+                        "training if --opponent-mix is given; still used as the yardstick.")
     p.add_argument("--format", default="gen9ou")
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--minibatch", type=int, default=128)
@@ -169,6 +189,15 @@ def main():
                    help="frozen checkpoint to face net-vs-net at each eval (a HELD-OUT "
                         "signal reported alongside in-distribution eval -- A and B in one run)")
     p.add_argument("--benchmark-episodes", type=int, default=50)
+    p.add_argument("--opponent-mix", default=None,
+                   help="train against a WEIGHTED MIXTURE sampled per episode instead of a "
+                        "single opponent. Spec: 'kind:weight,...' e.g. "
+                        "'maxbp:0.1,type-aware:0.2,speed-aware:0.4,selfplay:0.3'. The "
+                        "'selfplay' member is the frozen net from --opponent-ckpt (samples "
+                        "from its policy). Heuristic members anchor the learner so self-play "
+                        "can't drift it in a wrong direction.")
+    p.add_argument("--opponent-ckpt", default=None,
+                   help="frozen net used by the 'selfplay' member of --opponent-mix.")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
@@ -196,16 +225,39 @@ def main():
     def bench_opp(b, m, r):
         return _greedy_action(bench_net, embed_battle(b), m)
 
+    # Build the weighted training pool (opp_fn callables). Single opponent unless --opponent-mix.
+    opp_net = load_net(args.opponent_ckpt)[0] if args.opponent_ckpt else None
+    if args.opponent_mix:
+        pool, weights, labels = [], [], []
+        for tok in args.opponent_mix.split(","):
+            kind, _, w = tok.partition(":")
+            kind = kind.strip()
+            if kind == "selfplay":
+                if opp_net is None:
+                    raise SystemExit("--opponent-mix has 'selfplay' but --opponent-ckpt not given")
+                pool.append(_net_opp_fn(opp_net))
+            else:
+                pool.append(lambda b, m, r, k=kind: opponent_action(k, b, m, r))
+            weights.append(float(w) if w else 1.0)
+            labels.append(kind)
+        weights = np.array(weights, dtype=np.float64)
+        weights /= weights.sum()
+        train_desc = "mix(" + ", ".join(f"{l}:{p:.2f}" for l, p in zip(labels, weights)) + ")"
+    else:
+        pool = [lambda b, m, r: opponent_action(args.opponent, b, m, r)]
+        weights = np.array([1.0])
+        train_desc = args.opponent
+
     env.reset()
     learner, opp = env.possible_agents[0], env.possible_agents[1]
-    print(f"learner={learner} opp={opp} opponent_kind={args.opponent}")
+    print(f"learner={learner} opp={opp} train_opponent={train_desc} yardstick={args.opponent}")
     print(f"initial held-out win rate: "
           f"{evaluate(env, net, args.opponent, rng, learner, opp, args.eval_episodes):.2f}")
 
     start = time.perf_counter()
     ep_count = 0
     for update in range(1, args.updates + 1):
-        batch, train_wr = collect_rollout(env, net, args.opponent, rng, learner, opp,
+        batch, train_wr = collect_rollout(env, net, pool, weights, rng, learner, opp,
                                            args.episodes_per_update, args.gamma, args.lam)
         ep_count += args.episodes_per_update
         stats = ppo_update(net, opt, batch, args.epochs, args.minibatch, args.clip,
