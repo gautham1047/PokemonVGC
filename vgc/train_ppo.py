@@ -1,0 +1,213 @@
+"""Phase 1 PPO trainer — the upgrade from REINFORCE (vgc/train.py).
+
+Why PPO: REINFORCE plateaued at ~parity vs max-base-power with a large gap between
+sampled-play win rate (~0.15) and greedy win rate (~0.50) and entropy stuck high — i.e.
+it learned a weakly-correct action ranking but was too high-variance to *sharpen* it.
+PPO fixes exactly that via (a) a clipped surrogate objective that safely reuses each
+batch for several epochs, and (b) GAE for lower-variance advantages.
+
+Everything else is shared with the REINFORCE trainer: same env, network, team pool,
+scripted opponents, action masking, sparse ±1 reward, and greedy held-out eval. Run:
+
+    python -m vgc.train_ppo --opponent maxbp --format gen9ou
+
+The learner is agent1; agent2 is a scripted opponent. Transitions are collected only on
+steps where the learner was to move (same fix as train.py).
+"""
+
+import argparse
+import os
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.distributions import Categorical
+
+from vgc.model import VGCPolicyValueNet
+from vgc.opponents import opponent_action
+from vgc.state_encoding import VGCSinglesEnv
+from vgc.teams import PoolTeambuilder
+from vgc.train import CKPT_DIR, evaluate  # reuse greedy eval + checkpoint dir
+
+
+def compute_gae(rewards, values, gamma, lam):
+    """Per-episode GAE. Episodes end in a true terminal, so bootstrap value is 0."""
+    adv = np.zeros(len(rewards), dtype=np.float32)
+    last = 0.0
+    for t in reversed(range(len(rewards))):
+        v_next = values[t + 1] if t + 1 < len(values) else 0.0
+        delta = rewards[t] + gamma * v_next - values[t]
+        last = delta + gamma * lam * last
+        adv[t] = last
+    return adv
+
+
+def collect_rollout(env, net, opp_kind, rng, learner, opp, n_episodes, gamma, lam):
+    """Play n_episodes; return a flat batch of transitions + train win rate."""
+    obs_b, mask_b, act_b, logp_b, adv_b, ret_b = [], [], [], [], [], []
+    wins = 0
+    for _ in range(n_episodes):
+        obs, _ = env.reset()
+        ep_obs, ep_mask, ep_act, ep_logp, ep_val = [], [], [], [], []
+        won = None
+        while env.agents:
+            acts = {}
+            if env.agent1_to_move:
+                o = torch.from_numpy(obs[learner]["observation"]).float().unsqueeze(0)
+                m = torch.from_numpy(obs[learner]["action_mask"]).float().unsqueeze(0)
+                with torch.no_grad():
+                    logits, value = net(o, m)
+                dist = Categorical(logits=logits)
+                action = dist.sample()
+                acts[learner] = np.int64(action.item())
+                ep_obs.append(obs[learner]["observation"])
+                ep_mask.append(obs[learner]["action_mask"])
+                ep_act.append(action.item())
+                ep_logp.append(dist.log_prob(action).item())
+                ep_val.append(value.item())
+            if env.agent2_to_move:
+                acts[opp] = opponent_action(opp_kind, env.battle2,
+                                            obs[opp]["action_mask"], rng)
+            obs, reward, term, trunc, _ = env.step(acts)
+            r = reward.get(learner, 0.0)
+            if r != 0.0:
+                won = r > 0
+
+        if len(ep_act) == 0:
+            continue
+        won = bool(won)
+        wins += int(won)
+        ep_rew = [0.0] * len(ep_act)
+        ep_rew[-1] = 1.0 if won else -1.0  # sparse terminal reward on last decision
+        adv = compute_gae(ep_rew, ep_val, gamma, lam)
+        ret = adv + np.array(ep_val, dtype=np.float32)
+        obs_b.extend(ep_obs); mask_b.extend(ep_mask); act_b.extend(ep_act)
+        logp_b.extend(ep_logp); adv_b.extend(adv); ret_b.extend(ret)
+
+    batch = {
+        "obs": torch.tensor(np.array(obs_b), dtype=torch.float32),
+        "mask": torch.tensor(np.array(mask_b), dtype=torch.float32),
+        "action": torch.tensor(np.array(act_b), dtype=torch.long),
+        "logp_old": torch.tensor(np.array(logp_b), dtype=torch.float32),
+        "adv": torch.tensor(np.array(adv_b), dtype=torch.float32),
+        "ret": torch.tensor(np.array(ret_b), dtype=torch.float32),
+    }
+    return batch, wins / n_episodes
+
+
+def ppo_update(net, opt, batch, epochs, minibatch, clip, vcoef, entcoef, rng, target_kl):
+    obs, mask = batch["obs"], batch["mask"]
+    act, logp_old = batch["action"], batch["logp_old"]
+    adv, ret = batch["adv"], batch["ret"]
+    adv = (adv - adv.mean()) / (adv.std() + 1e-8)  # normalize advantages
+
+    n = act.shape[0]
+    idx = np.arange(n)
+    last = {}
+    epochs_run = 0
+    for _ in range(epochs):
+        epoch_kls = []
+        rng.shuffle(idx)
+        for start in range(0, n, minibatch):
+            mb = idx[start:start + minibatch]
+            logits, value = net(obs[mb], mask[mb])
+            dist = Categorical(logits=logits)
+            logp = dist.log_prob(act[mb])
+            ratio = torch.exp(logp - logp_old[mb])
+            surr1 = ratio * adv[mb]
+            surr2 = torch.clamp(ratio, 1 - clip, 1 + clip) * adv[mb]
+            policy_loss = -torch.min(surr1, surr2).mean()
+            value_loss = F.mse_loss(value, ret[mb])
+            entropy = dist.entropy().mean()
+            loss = policy_loss + vcoef * value_loss - entcoef * entropy
+
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step()
+            with torch.no_grad():
+                # k3 KL estimator (always >= 0), Schulman's approx.
+                logratio = logp - logp_old[mb]
+                approx_kl = ((torch.exp(logratio) - 1) - logratio).mean().item()
+            epoch_kls.append(approx_kl)
+            last = {"pi": policy_loss.item(), "v": value_loss.item(),
+                    "H": entropy.item(), "kl": approx_kl}
+        epochs_run += 1
+        # Early-stop the update once it has moved too far, to prevent the over-aggressive
+        # steps (KL spikes) that were destabilizing training.
+        if target_kl is not None and np.mean(epoch_kls) > target_kl:
+            break
+    last["ep"] = epochs_run
+    return last
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--updates", type=int, default=250)
+    p.add_argument("--episodes-per-update", type=int, default=40)  # bigger batch = lower-variance advantages
+    p.add_argument("--opponent", choices=["random", "maxbp"], default="maxbp")
+    p.add_argument("--format", default="gen9ou")
+    p.add_argument("--epochs", type=int, default=4)
+    p.add_argument("--minibatch", type=int, default=128)
+    p.add_argument("--clip", type=float, default=0.2)
+    p.add_argument("--target-kl", type=float, default=0.03,
+                   help="Early-stop a PPO update once its mean KL exceeds this "
+                        "(prevents over-aggressive steps). Set 0 to disable.")
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--gamma", type=float, default=0.99)
+    p.add_argument("--lam", type=float, default=0.95)
+    p.add_argument("--entropy-coef", type=float, default=0.01)
+    p.add_argument("--value-coef", type=float, default=0.5)
+    p.add_argument("--eval-every", type=int, default=25)
+    p.add_argument("--eval-episodes", type=int, default=100)
+    p.add_argument("--seed", type=int, default=0)
+    args = p.parse_args()
+
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    os.makedirs(CKPT_DIR, exist_ok=True)
+    run_id = f"ppo_{args.opponent}_{args.format}_{time.strftime('%Y%m%d-%H%M%S')}_seed{args.seed}"
+    ckpt_path = os.path.join(CKPT_DIR, run_id + ".pt")
+    print(f"run_id={run_id} -> {ckpt_path}")
+
+    team = None if "randombattle" in args.format else PoolTeambuilder(seed=args.seed)
+    if team is not None:
+        print(f"team pool ({len(team.labels)}): {team.labels}")
+    env = VGCSinglesEnv(battle_format=args.format, strict=False, team=team)
+    net = VGCPolicyValueNet()
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+
+    env.reset()
+    learner, opp = env.possible_agents[0], env.possible_agents[1]
+    print(f"learner={learner} opp={opp} opponent_kind={args.opponent}")
+    print(f"initial held-out win rate: "
+          f"{evaluate(env, net, args.opponent, rng, learner, opp, args.eval_episodes):.2f}")
+
+    start = time.perf_counter()
+    ep_count = 0
+    for update in range(1, args.updates + 1):
+        batch, train_wr = collect_rollout(env, net, args.opponent, rng, learner, opp,
+                                           args.episodes_per_update, args.gamma, args.lam)
+        ep_count += args.episodes_per_update
+        stats = ppo_update(net, opt, batch, args.epochs, args.minibatch, args.clip,
+                           args.value_coef, args.entropy_coef, rng,
+                           args.target_kl if args.target_kl > 0 else None)
+        print(f"update {update:3d} | train_wr {train_wr:.2f} | "
+              f"pi {stats['pi']:+.3f} v {stats['v']:.3f} H {stats['H']:.3f} "
+              f"kl {stats['kl']:+.4f} ep {stats['ep']} | eps {ep_count} | "
+              f"{ep_count / (time.perf_counter() - start):.2f} ep/s")
+
+        if update % args.eval_every == 0 or update == args.updates:
+            wr = evaluate(env, net, args.opponent, rng, learner, opp, args.eval_episodes)
+            print(f"  >> held-out win rate: {wr:.2f}")
+            torch.save({"model": net.state_dict(), "update": update, "eval_wr": wr,
+                        "opponent": args.opponent, "seed": args.seed, "run_id": run_id},
+                       ckpt_path)
+
+    env.close()
+    print(f"done. total episodes={ep_count}, wall={time.perf_counter() - start:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

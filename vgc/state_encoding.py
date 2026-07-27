@@ -55,7 +55,12 @@ _TYPE_IDX = {n: i for i, n in enumerate(TYPE_VOCAB)}
 
 # ---- Dimensions ----
 
-MOVE_DIM = 1 + 1 + len(CATEGORY_VOCAB) + len(TYPE_VOCAB)  # bp, acc, category, type
+# bp, acc, category, type, + PRECOMPUTED type-effectiveness vs the opposing active.
+# The last feature is the crux: instead of forcing the net to learn the 18x18 type
+# chart from raw type one-hots + sparse reward (a hard cross-token multiplicative
+# function), we hand it the answer -- damage_multiplier(move) vs the current opponent
+# active -- as a scalar. It is opponent-relative and recomputed every turn.
+MOVE_DIM = 1 + 1 + len(CATEGORY_VOCAB) + len(TYPE_VOCAB) + 1
 MOVES_PER_MON = 4
 TOKEN_DIM = (
     1                      # hp fraction
@@ -64,6 +69,7 @@ TOKEN_DIM = (
     + len(STAT_KEYS)       # base stats / 200
     + len(TYPE_VOCAB)      # types multi-hot
     + 4                    # flags: is_active, is_fainted, is_opponent, is_revealed
+    + 1                    # defensive: worst-case incoming multiplier vs opposing active
     + MOVES_PER_MON * MOVE_DIM
 )
 N_OUR = 6
@@ -91,7 +97,17 @@ def _onehot(name: Optional[str], vocab_index: dict, out: np.ndarray):
             out[i] = 1.0
 
 
-def _encode_move(move) -> np.ndarray:
+def _safe_multiplier(defender, type_or_move) -> float:
+    """defender.damage_multiplier(...) in {0,.25,.5,1,2,4}, guarded. 0 if unknown."""
+    if defender is None or type_or_move is None:
+        return 0.0
+    try:
+        return float(defender.damage_multiplier(type_or_move))
+    except Exception:  # noqa - typeless/edge moves
+        return 1.0
+
+
+def _encode_move(move, enemy_active) -> np.ndarray:
     v = np.zeros(MOVE_DIM, dtype=np.float32)
     if move is None:
         return v
@@ -106,11 +122,24 @@ def _encode_move(move) -> np.ndarray:
     off += len(CATEGORY_VOCAB)
     if move.type is not None:
         _onehot(move.type.name, _TYPE_IDX, v[off:off + len(TYPE_VOCAB)])
+    off += len(TYPE_VOCAB)
+    # Precomputed type effectiveness of this move vs the current opposing active (/4).
+    v[off] = _safe_multiplier(enemy_active, move) / 4.0
     return v
 
 
-def _encode_pokemon(mon, is_active: bool, is_opponent: bool) -> np.ndarray:
-    """Encode one Pokemon token. `mon` is None for an unrevealed/absent slot."""
+def _defensive_multiplier(mon, enemy_active) -> float:
+    """Worst-case (max) type multiplier the enemy active's STAB types deal to `mon`."""
+    if enemy_active is None:
+        return 0.0
+    mults = [_safe_multiplier(mon, t) for t in enemy_active.types if t is not None]
+    return max(mults) if mults else 1.0
+
+
+def _encode_pokemon(mon, is_active: bool, is_opponent: bool, enemy_active) -> np.ndarray:
+    """Encode one Pokemon token. `mon` is None for an unrevealed/absent slot.
+    `enemy_active` is the currently-active Pokemon on the OTHER side, used to compute
+    the opponent-relative matchup features (offensive per-move, defensive per-token)."""
     v = np.zeros(TOKEN_DIM, dtype=np.float32)
     if mon is None:
         return v
@@ -136,12 +165,16 @@ def _encode_pokemon(mon, is_active: bool, is_opponent: bool) -> np.ndarray:
     v[off + 2] = 1.0 if is_opponent else 0.0
     v[off + 3] = 1.0  # is_revealed (this slot holds a known mon)
     off += 4
+    # Defensive matchup: how hard the opposing active's STAB types hit this mon (/4).
+    # Drives switching -- "bring in the mon that resists what's out".
+    v[off] = _defensive_multiplier(mon, enemy_active) / 4.0
+    off += 1
     # Moves in stable order; for the active mon this order aligns with action indices
     # 6..9 (SinglesEnv uses list(active.moves.values())[:4]).
     moves = list(mon.moves.values())[:MOVES_PER_MON]
     for i in range(MOVES_PER_MON):
         mv = moves[i] if i < len(moves) else None
-        v[off + i * MOVE_DIM:off + (i + 1) * MOVE_DIM] = _encode_move(mv)
+        v[off + i * MOVE_DIM:off + (i + 1) * MOVE_DIM] = _encode_move(mv, enemy_active)
     return v
 
 
@@ -179,23 +212,25 @@ def embed_battle(battle) -> np.ndarray:
     """Battle -> flat float32 observation of length OBS_DIM."""
     obs = np.zeros(OBS_DIM, dtype=np.float32)
 
-    our = _ordered_side(list(battle.team.values()), battle.active_pokemon)
-    opp = _ordered_side(list(battle.opponent_team.values()),
-                        battle.opponent_active_pokemon)
+    our_active = battle.active_pokemon
+    opp_active = battle.opponent_active_pokemon
+    our = _ordered_side(list(battle.team.values()), our_active)
+    opp = _ordered_side(list(battle.opponent_team.values()), opp_active)
 
     presence = obs[OFF_PRESENCE:OFF_PRESENCE + PRESENCE_LEN]
+    # Our mons' matchup features are computed vs the opponent's active, and vice versa.
     for slot in range(N_OUR):
         mon = our[slot]
-        is_active = mon is not None and mon is battle.active_pokemon
+        is_active = mon is not None and mon is our_active
         obs[OFF_TOKENS + slot * TOKEN_DIM:OFF_TOKENS + (slot + 1) * TOKEN_DIM] = \
-            _encode_pokemon(mon, is_active, is_opponent=False)
+            _encode_pokemon(mon, is_active, is_opponent=False, enemy_active=opp_active)
         presence[slot] = 1.0 if mon is not None else 0.0
     for j in range(N_OPP):
         slot = N_OUR + j
         mon = opp[j]
-        is_active = mon is not None and mon is battle.opponent_active_pokemon
+        is_active = mon is not None and mon is opp_active
         obs[OFF_TOKENS + slot * TOKEN_DIM:OFF_TOKENS + (slot + 1) * TOKEN_DIM] = \
-            _encode_pokemon(mon, is_active, is_opponent=True)
+            _encode_pokemon(mon, is_active, is_opponent=True, enemy_active=our_active)
         presence[slot] = 1.0 if mon is not None else 0.0
 
     obs[OFF_GLOBAL:OFF_GLOBAL + GLOBAL_DIM] = _encode_global(battle)
